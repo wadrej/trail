@@ -1,0 +1,160 @@
+version: "2"
+
+run:
+  concurrency: 4
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    # Core essentials (from go-pkgz base)
+    - copyloopvar # Loop variable issues
+    - errcheck # Unchecked errors (CRITICAL)
+    - errorlint # Error wrapping
+    - goconst # Repeated strings → constants
+    - gochecknoinits # Init function checks
+    - gocritic # Various checks
+    - gocyclo # Cyclomatic complexity
+    - gosec # Security issues
+    - govet # Go vet
+    - ineffassign # Ineffectual assignments
+    - lll # Line length limit
+    - misspell # Spelling
+    - nakedret # Naked returns
+    - prealloc # Preallocate slices
+    - revive # Golint replacement
+    - staticcheck # Static analysis
+    - unconvert # Unnecessary conversions
+    - unparam # Unused parameters
+    - unused # Unused code
+    - noctx # Detects function and method with missing usage of context.Context.
+
+    # High-value additions from Golden Config
+    - exhaustive # Enum switch exhaustiveness
+    - godot # Comment punctuation
+    - nilerr # Nil error patterns
+    - nilnil # Simultaneous nil returns
+    - perfsprint # Printf optimization
+    - reassign # Global variable reassignment
+    - testableexamples # Example test validation
+    - usestdlibvars # Use stdlib constants
+    - wastedassign # Wasted assignments
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+
+    errorlint:
+      errorf: true
+      asserts: true
+      comparison: true
+
+    exhaustive:
+      check:
+        - switch
+        - map
+      default-signifies-exhaustive: true
+
+    goconst:
+      min-len: 2
+      min-occurrences: 2
+
+    gocritic:
+      settings:
+        captLocal:
+          paramsOnly: false
+        underef:
+          skipRecvDeref: false
+
+    gocyclo:
+      min-complexity: 15
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+
+    mnd:
+      ignored-functions:
+        - os.Chmod
+        - os.Mkdir
+        - os.MkdirAll
+        - os.OpenFile
+        - os.WriteFile
+
+    lll:
+      line-length: 120
+
+    misspell:
+      locale: US
+
+    nakedret:
+      max-func-lines: 0
+
+    perfsprint:
+      int-conversion: true
+      err-error: true
+      errorf: true
+      sprintf1: true
+      strconcat: false
+
+    reassign:
+      patterns:
+        - ".*"
+
+  exclusions:
+    generated: lax
+    presets:
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      # Ignore HTTP timeout warning (common in libraries)
+      - linters:
+          - gosec
+        text: "G114: Use of net/http serve function that has no support for setting timeouts"
+
+      # Ignore unused parameters in tests
+      - linters:
+          - revive
+          - unparam
+        path: _test\.go$
+        text: unused-parameter
+
+      # Relax linters in tests
+      - linters:
+          - gosec
+          - noctx
+          - goconst
+          - gocyclo
+          - godot
+        path: _test\.go$
+
+      - linters:
+          - revive
+        text: "should have a package comment"
+
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 50
+
+output:
+  formats:
+    text:
+      print-linter-name: true
+      print-issued-lines: true
+
+formatters:
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
