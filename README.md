@@ -8,7 +8,7 @@ No reflection, no magic - just clean routing on top of `net/http`.
 ## Features
 
 - Built on the Go 1.22 `ServeMux`; no third-party core dependency.
-- Straightforward API: verb helpers, route builders, and groups.
+- Straightforward API: verb helpers, groups, and flexible composition.
 - Flexible middleware chaining at router, group, and route level.
 - Easy composition with `Group`, `Bind`, and `Mount`.
 - Path normalisation to avoid duplicate handler registration.
@@ -28,6 +28,7 @@ Go ≥ 1.22 is required because Trail relies on the new `ServeMux` path features
 package main
 
 import (
+	"log"
 	"net/http"
 	"github.com/wadrej/trail"
 )
@@ -44,26 +45,22 @@ func main() {
 		w.Write([]byte("user: " + id))
 	})
 
-	http.ListenAndServe(":8080", r)
+	log.Fatal(http.ListenAndServe(":8080", r))
 }
 
 ```
 
-## API Overview
+## Middleware Execution Order
 
-| Helper                            | Purpose                                                                 |
-| --------------------------------- | ----------------------------------------------------------------------- |
-| `trail.New()`                     | Construct a new router (`*trail.Router`).                               |
-| `(*Router).Use(mw ...)`           | Add middleware at the current scope (router/group).                     |
-| `(*Router).Group(prefix, mw ...)` | Create a scoped router inheriting parent middleware and prefix.         |
-| `(*Router).GET/POST/...`          | Register handlers for common HTTP verbs.                                |
-| `(*Router).Route(method, path)`   | Build a route with chained configuration; returns `*RouteBuilder`.      |
-| `(*RouteBuilder).With(mw ...)`    | Attach extra middleware to the specific route.                          |
-| `(*RouteBuilder).Handler(fn)`     | Finalise the route with a handler.                                      |
-| `(*Router).Bind(prefix, child)`   | Mount another Trail router under a prefix while keeping route metadata. |
-| `(*Router).Mount(prefix, h, mw)`  | Mount any `http.Handler`, optionally wrapping with middleware.          |
-| `(*Router).Handle/HandleFunc`     | Register handlers using `ServeMux`-style patterns (`METHOD path`).      |
-| `(*Router).Routes()`              | Inspect registered routes (for tests, docs, etc.).                      |
+Middleware runs from outermost to innermost at request time.
+Router-level middleware executes first, then group-level, then route-level.
+
+```go
+router.Use(logging)                  // executes first (outermost)
+group := router.Group("/api", auth)  // executes second
+group.GET("/data", h, rateLimit)     // executes last (innermost)
+// order on request: logging → auth → rateLimit → handler
+```
 
 ## Philosophy
 
@@ -75,4 +72,4 @@ Trail follows Go’s design values:
 
 ## License
 
-MIT © 2025 wadrej
+MIT License - see [LICENSE](LICENSE) for details.

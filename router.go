@@ -8,11 +8,12 @@ import (
 
 // Router is a simple HTTP router with support for route grouping and middleware.
 type Router struct {
-	*http.ServeMux
+	mux         *http.ServeMux
 	prefix      string
 	routes      []Route
 	middlewares []func(http.Handler) http.Handler
 	parent      *Router
+	sealed      bool
 }
 
 // ensure router implements http.Handler.
@@ -21,11 +22,7 @@ var _ http.Handler = (*Router)(nil)
 // New creates a new Router instance.
 func New() *Router {
 	return &Router{
-		ServeMux:    http.NewServeMux(),
-		prefix:      "",
-		routes:      nil,
-		middlewares: nil,
-		parent:      nil,
+		mux: http.NewServeMux(),
 	}
 }
 
@@ -40,33 +37,23 @@ func (r Route) String() string {
 	return r.method + " " + r.path
 }
 
-// RouteBuilder helps in building routes with method, path, and middlewares.
-type RouteBuilder struct {
-	router      *Router
-	path        string
-	method      string
-	middlewares []func(http.Handler) http.Handler
+// Method returns the HTTP method of the route, or "*" for method-agnostic routes.
+func (r Route) Method() string {
+	return r.method
 }
 
-// With adds middlewares to the route and returns the route builder for chaining.
-func (rb *RouteBuilder) With(middlewares ...func(http.Handler) http.Handler) *RouteBuilder {
-	rb.middlewares = append(rb.middlewares, filterMiddlewares(middlewares)...)
-	return rb
-}
-
-// Handler sets the handler for the route and registers it with the router.
-func (rb *RouteBuilder) Handler(handler http.HandlerFunc) {
-	if handler == nil {
-		return
-	}
-
-	rb.router.addRoute(rb.method, rb.path, handler, rb.middlewares...)
+// Path returns the registered path of the route.
+func (r Route) Path() string {
+	return r.path
 }
 
 // Group creates a route group with the provided prefix and optional middlewares.
 func (r *Router) Group(prefix string, middlewares ...func(http.Handler) http.Handler) *Router {
+	// prevent adding middlewares to parent after grouping
+	r.sealed = true
+
 	return &Router{
-		ServeMux:    r.ServeMux,
+		mux:         r.mux,
 		prefix:      combinePrefix(r.prefix, prefix),
 		middlewares: append(slices.Clone(r.middlewares), filterMiddlewares(middlewares)...),
 		parent:      r,
@@ -79,6 +66,13 @@ func (r *Router) Bind(prefix string, external *Router) *Router {
 		return r
 	}
 
+	if external.parent != nil {
+		panic("trail: bind requires a root router, not a sub-group")
+	}
+
+	// prevent adding middlewares to parent after grouping
+	r.sealed = true
+
 	// build the full prefix
 	prefix = combinePrefix(r.prefix, prefix)
 
@@ -86,9 +80,15 @@ func (r *Router) Bind(prefix string, external *Router) *Router {
 
 	// merge routes from external router into root
 	for _, route := range external.Routes() {
+		fullRoutePath := prefix + route.path
+		for _, existing := range root.routes {
+			if existing.method == route.method && existing.path == fullRoutePath {
+				panic("trail: route already exists: " + route.method + " " + fullRoutePath)
+			}
+		}
 		root.routes = append(root.routes, Route{
 			method: route.method,
-			path:   prefix + route.path,
+			path:   fullRoutePath,
 		})
 	}
 
@@ -106,6 +106,9 @@ func (r *Router) Mount(prefix string, handler http.Handler, middlewares ...func(
 	if handler == nil {
 		return r
 	}
+
+	// prevent adding middlewares to parent after grouping
+	r.sealed = true
 
 	prefix = combinePrefix(r.prefix, prefix)
 
@@ -127,6 +130,10 @@ func (r *Router) Mount(prefix string, handler http.Handler, middlewares ...func(
 
 // Use adds middleware(s) to the router and returns the router for chaining.
 func (r *Router) Use(middlewares ...func(http.Handler) http.Handler) *Router {
+	if r.sealed {
+		panic("trail: cannot add middleware after handler, group, bind, or mount is added")
+	}
+
 	if len(middlewares) == 0 {
 		return r
 	}
@@ -136,17 +143,19 @@ func (r *Router) Use(middlewares ...func(http.Handler) http.Handler) *Router {
 }
 
 // Routes returns all registered routes in the router.
-func (r Router) Routes() []Route {
-	return r.root().routes
-}
-
-// Route creates a new route builder for the specified method and path.
-func (r *Router) Route(method, path string) *RouteBuilder {
-	return &RouteBuilder{
-		router: r,
-		method: method,
-		path:   path,
+func (r *Router) Routes() []Route {
+	all := r.root().routes
+	if r.prefix == "" {
+		return all
 	}
+
+	var out []Route
+	for _, route := range all {
+		if route.path == r.prefix || strings.HasPrefix(route.path, r.prefix+"/") {
+			out = append(out, route)
+		}
+	}
+	return out
 }
 
 // Handle registers the handler for the given pattern.
@@ -158,11 +167,8 @@ func (r *Router) Handle(pattern string, handler http.Handler) {
 	// parse method and path from pattern
 	method, path := parsePattern(pattern)
 
-	// wrap the handler to match http.HandlerFunc signature
-	// and register the route
-	r.addRoute(method, path, func(w http.ResponseWriter, r *http.Request) {
-		handler.ServeHTTP(w, r)
-	})
+	// register the route
+	r.addRoute(method, path, handler.ServeHTTP)
 }
 
 // HandleFunc registers the handler function for the given pattern.
@@ -177,12 +183,17 @@ func (r *Router) HandleFunc(pattern string, handler http.HandlerFunc) {
 	r.addRoute(method, path, handler)
 }
 
+// ServeHTTP implements the http.Handler interface, allowing the router to serve HTTP requests.
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.mux.ServeHTTP(w, req)
+}
+
 func parsePattern(pattern string) (method, path string) {
 	parts := strings.SplitN(pattern, " ", 2)
 	if len(parts) == 2 {
 		return parts[0], parts[1]
 	}
-	return http.MethodGet, parts[0]
+	return "", parts[0]
 }
 
 func (r *Router) addRoute(
@@ -191,32 +202,55 @@ func (r *Router) addRoute(
 	handler http.HandlerFunc,
 	middlewares ...func(http.Handler) http.Handler,
 ) {
-	if method == "" || handler == nil {
+	if handler == nil {
 		return
 	}
 
-	fullPath := fullPath(
+	// prevent adding middlewares to parent after grouping
+	r.sealed = true
+
+	// build the full path
+	routePath := fullPath(
 		r.prefix,
 		normalizePath(r.prefix, path),
 	)
 
-	pattern := method + " " + fullPath
-	if strings.HasSuffix(fullPath, "/") {
-		pattern += "{$}"
+	// build the pattern for registration
+	pattern := routePath
+	if method != "" {
+		pattern = method + " " + routePath
+	}
+
+	if strings.HasSuffix(routePath, "/") {
+		pattern += "{$}" // special marker to indicate trailing slash for exact match
 	} else {
 		pattern = strings.TrimRight(pattern, "/")
 	}
 
 	root := r.root()
 
+	// add the route to the root router's route list for tracking
+	trackedMethod := method
+	if trackedMethod == "" {
+		trackedMethod = "*"
+	}
+
+	// check for duplicate routes in the router
+	for _, existing := range root.routes {
+		if existing.method == trackedMethod && existing.path == routePath {
+			panic("trail: route already exists: " + pattern)
+		}
+	}
+
 	root.routes = append(root.routes, Route{
-		method: method,
-		path:   fullPath,
+		method: trackedMethod,
+		path:   routePath,
 	})
 
-	root.ServeMux.HandleFunc(
+	// register the handler with the root ServeMux, applying middlewares
+	root.mux.HandleFunc(
 		pattern,
-		chain(handler, filterMiddlewares(slices.Concat(middlewares, r.middlewares))...).ServeHTTP,
+		chain(handler, filterMiddlewares(slices.Concat(r.middlewares, middlewares))...).ServeHTTP,
 	)
 }
 
@@ -235,7 +269,7 @@ func (r *Router) mount(prefix string, handler http.Handler, middlewares []func(h
 
 	if prefix == "/" {
 		// for root pattern, mount directly with middlewares
-		root.ServeMux.Handle("/", chain(handler, middlewares...))
+		root.mux.Handle("/", chain(handler, middlewares...))
 		return
 	}
 
@@ -250,13 +284,13 @@ func (r *Router) mount(prefix string, handler http.Handler, middlewares []func(h
 	handler = chain(http.StripPrefix(pattern, handler), middlewares...)
 
 	// register the main pattern with trailing slash
-	root.ServeMux.Handle(prefix, handler)
+	root.mux.Handle(prefix, handler)
 
 	// also register without trailing slash for exact matches
 	// redirect to the version with trailing slash
 	// to ensure consistent URL structure
 	if pattern != "" && pattern != "/" {
-		root.ServeMux.Handle(pattern, http.RedirectHandler(prefix, http.StatusTemporaryRedirect))
+		root.mux.Handle(pattern, http.RedirectHandler(prefix, http.StatusPermanentRedirect))
 	}
 }
 
@@ -277,6 +311,8 @@ func chain(h http.Handler, middlewares ...func(http.Handler) http.Handler) http.
 	return h
 }
 
+// cleanPrefix normalizes the prefix by ensuring it starts with a slash
+// and does not end with a slash (unless it's the root).
 func cleanPrefix(prefix string) string {
 	if prefix == "" || prefix == "/" {
 		return ""
@@ -325,9 +361,6 @@ func normalizePath(prefix, path string) string {
 }
 
 func fullPath(prefix, path string) string {
-	if path == "" {
-		return ""
-	}
 	prefix = cleanPrefix(prefix)
 	if prefix == "" {
 		return path
@@ -365,5 +398,37 @@ func (r *Router) PATCH(path string, handler http.HandlerFunc, middlewares ...fun
 // DELETE adds a DELETE route to the router.
 func (r *Router) DELETE(path string, handler http.HandlerFunc, middlewares ...func(http.Handler) http.Handler) *Router {
 	r.addRoute(http.MethodDelete, path, handler, middlewares...)
+	return r
+}
+
+// OPTIONS adds an OPTIONS route to the router.
+func (r *Router) OPTIONS(
+	path string,
+	handler http.HandlerFunc,
+	middlewares ...func(http.Handler) http.Handler,
+) *Router {
+	r.addRoute(http.MethodOptions, path, handler, middlewares...)
+	return r
+}
+
+// HEAD adds a HEAD route to the router.
+func (r *Router) HEAD(path string, handler http.HandlerFunc, middlewares ...func(http.Handler) http.Handler) *Router {
+	r.addRoute(http.MethodHead, path, handler, middlewares...)
+	return r
+}
+
+// CONNECT adds a CONNECT route to the router.
+func (r *Router) CONNECT(
+	path string,
+	handler http.HandlerFunc,
+	middlewares ...func(http.Handler) http.Handler,
+) *Router {
+	r.addRoute(http.MethodConnect, path, handler, middlewares...)
+	return r
+}
+
+// TRACE adds a TRACE route to the router.
+func (r *Router) TRACE(path string, handler http.HandlerFunc, middlewares ...func(http.Handler) http.Handler) *Router {
+	r.addRoute(http.MethodTrace, path, handler, middlewares...)
 	return r
 }

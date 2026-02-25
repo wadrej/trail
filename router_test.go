@@ -28,6 +28,10 @@ func TestRouterHandlesStandardMethods(t *testing.T) {
 		{"PUT", http.MethodPut, (*trail.Router).PUT, "/put", http.StatusAccepted},
 		{"PATCH", http.MethodPatch, (*trail.Router).PATCH, "/patch", http.StatusNoContent},
 		{"DELETE", http.MethodDelete, (*trail.Router).DELETE, "/delete", http.StatusNoContent},
+		{"OPTIONS", http.MethodOptions, (*trail.Router).OPTIONS, "/options", http.StatusOK},
+		{"HEAD", http.MethodHead, (*trail.Router).HEAD, "/head", http.StatusOK},
+		{"CONNECT", http.MethodConnect, (*trail.Router).CONNECT, "/connect", http.StatusOK},
+		{"TRACE", http.MethodTrace, (*trail.Router).TRACE, "/trace", http.StatusOK},
 	}
 
 	for _, tc := range cases {
@@ -47,6 +51,62 @@ func TestRouterHandlesStandardMethods(t *testing.T) {
 			assert.Equal(t, tc.method+" "+tc.path, router.Routes()[0].String())
 		})
 	}
+}
+
+func TestRouterDuplicateRoutePanics(t *testing.T) {
+	t.Run("verb route", func(t *testing.T) {
+		router := trail.New()
+		router.GET("/duplicate", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		assert.Panics(t, func() {
+			router.GET("/duplicate", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+		})
+	})
+
+	t.Run("Handle", func(t *testing.T) {
+		router := trail.New()
+		router.Handle("/dup", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		assert.Panics(t, func() {
+			router.Handle("/dup", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		})
+	})
+
+	t.Run("HandleFunc", func(t *testing.T) {
+		router := trail.New()
+		router.HandleFunc("/dup", func(http.ResponseWriter, *http.Request) {})
+		assert.Panics(t, func() {
+			router.HandleFunc("/dup", func(http.ResponseWriter, *http.Request) {})
+		})
+	})
+}
+
+func TestRouterSealedPanics(t *testing.T) {
+	t.Run("Use after route", func(t *testing.T) {
+		router := trail.New()
+		router.GET("/foo", func(http.ResponseWriter, *http.Request) {})
+		assert.Panics(t, func() { router.Use(testMiddleware) })
+	})
+
+	t.Run("Use after Group", func(t *testing.T) {
+		router := trail.New()
+		router.Group("/api")
+		assert.Panics(t, func() { router.Use(testMiddleware) })
+	})
+
+	t.Run("Use after Bind", func(t *testing.T) {
+		router := trail.New()
+		router.Bind("/api", trail.New())
+		assert.Panics(t, func() { router.Use(testMiddleware) })
+	})
+
+	t.Run("Use after Mount", func(t *testing.T) {
+		router := trail.New()
+		router.Mount("/api", http.NewServeMux())
+		assert.Panics(t, func() { router.Use(testMiddleware) })
+	})
 }
 
 func TestRouterGroupAndMounting(t *testing.T) {
@@ -133,6 +193,18 @@ func TestRouterGroupAndMounting(t *testing.T) {
 		assert.Equal(t, "* /api/v1", router.Routes()[0].String())
 	})
 
+	t.Run("mount redirect without trailing slash", func(t *testing.T) {
+		router := trail.New()
+		router.Mount("/api", http.NewServeMux())
+
+		// POST confirms 308 (not 301): the method is preserved on redirect.
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api", http.NoBody))
+
+		assert.Equal(t, http.StatusPermanentRedirect, rr.Code)
+		assert.Equal(t, "/api/", rr.Header().Get("Location"))
+	})
+
 	t.Run("mount at root", func(t *testing.T) {
 		log, buf := testLogger()
 		router := trail.New()
@@ -156,61 +228,27 @@ func TestRouterGroupAndMounting(t *testing.T) {
 	})
 }
 
-func TestRouterRouteBuilder(t *testing.T) {
-	log, buf := testLogger()
-	router := trail.New()
-	router.Use(loggerMiddleware(log))
-
-	router.Route(http.MethodGet, "/get").
-		With(testMiddleware).
-		Handler(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})
-
-	group := router.Group("/api/v1")
-	group.Route(http.MethodGet, "/get").
-		With(testMiddleware).
-		Handler(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})
-
-	rr := httptest.NewRecorder()
-	router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/get", http.NoBody))
-
-	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, "true", rr.Header().Get("X-Test-Middleware"))
-	assert.Contains(t, buf.String(), "method=GET path=/get status=200")
-
-	rrGroup := httptest.NewRecorder()
-	router.ServeHTTP(rrGroup, httptest.NewRequest(http.MethodGet, "/api/v1/get", http.NoBody))
-
-	assert.Equal(t, http.StatusOK, rrGroup.Code)
-	assert.Equal(t, "true", rrGroup.Header().Get("X-Test-Middleware"))
-	assert.Contains(t, buf.String(), "method=GET path=/api/v1/get status=200")
-
-	routes := router.Routes()
-	assert.Len(t, routes, 2)
-	assert.Equal(t, "GET /get", routes[0].String())
-	assert.Equal(t, "GET /api/v1/get", routes[1].String())
-}
-
 func TestRouterPathNormalization(t *testing.T) {
+	t.Run("trailing slash in route, no slash in request", func(t *testing.T) {
+		router := trail.New()
+		router.GET("/get/", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/get", http.NoBody))
+
+		// ServeMux redirects to the trailing-slash URL; exact code (301 vs 307) varies by Go version.
+		assert.True(t, rr.Code == http.StatusMovedPermanently || rr.Code == http.StatusTemporaryRedirect)
+		assert.Equal(t, "/get/", rr.Header().Get("Location"))
+	})
+
 	cases := []struct {
 		name        string
 		setup       func(*trail.Router)
 		requestPath string
 		wantCode    int
 	}{
-		{
-			name: "trailing slash in route, no slash in request",
-			setup: func(r *trail.Router) {
-				r.GET("/get/", func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusOK)
-				})
-			},
-			requestPath: "/get",
-			wantCode:    http.StatusMovedPermanently,
-		},
 		{
 			name: "trailing slash",
 			setup: func(r *trail.Router) {
@@ -246,7 +284,7 @@ func TestRouterPathNormalization(t *testing.T) {
 	}
 }
 
-func TestRouterErrorHandling(t *testing.T) {
+func TestRouterNilHandlerAndEmptyPath(t *testing.T) {
 	router := trail.New()
 
 	router.GET("/not-exists", nil)
@@ -277,7 +315,7 @@ func TestRouterHandleVariants(t *testing.T) {
 				}))
 			},
 			request:   httptest.NewRequest(http.MethodGet, "/handle", http.NoBody),
-			wantRoute: "GET /handle",
+			wantRoute: "* /handle",
 			wantCode:  http.StatusOK,
 		},
 		{
@@ -288,7 +326,7 @@ func TestRouterHandleVariants(t *testing.T) {
 				})
 			},
 			request:   httptest.NewRequest(http.MethodGet, "/handlefunc", http.NoBody),
-			wantRoute: "GET /handlefunc",
+			wantRoute: "* /handlefunc",
 			wantCode:  http.StatusCreated,
 		},
 		{
@@ -410,42 +448,6 @@ func TestRouterPathVariables(t *testing.T) {
 	}
 }
 
-func TestRouteBuilderGuardClauses(t *testing.T) {
-	cases := []struct {
-		name     string
-		register func(*trail.Router)
-	}{
-		{
-			name: "nil handler",
-			register: func(r *trail.Router) {
-				r.Route(http.MethodGet, "/nil").Handler(nil)
-			},
-		},
-		{
-			name: "empty method",
-			register: func(r *trail.Router) {
-				r.Route("", "/missing-method").Handler(func(http.ResponseWriter, *http.Request) {})
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			router := trail.New()
-			tc.register(router)
-			assert.Empty(t, router.Routes(), "guard clause should prevent route registration")
-		})
-	}
-}
-
-func TestRouteBuilderAllowsRootPath(t *testing.T) {
-	router := trail.New()
-	router.Route(http.MethodGet, "").Handler(func(http.ResponseWriter, *http.Request) {})
-
-	assert.Len(t, router.Routes(), 1)
-	assert.Equal(t, "GET /", router.Routes()[0].String())
-}
-
 func TestRouterBindMountGuards(t *testing.T) {
 	t.Run("bind nil router", func(t *testing.T) {
 		router := trail.New()
@@ -472,17 +474,161 @@ func TestRouterHandleGuardClauses(t *testing.T) {
 	assert.Empty(t, router.Routes())
 }
 
-func TestRouterUseNoopWithEmptyInput(t *testing.T) {
+func TestRouteAccessors(t *testing.T) {
 	router := trail.New()
-	assert.Same(t, router, router.Use())
-	assert.Same(t, router, router.Use())
-	router.Route(http.MethodGet, "/check").Handler(func(http.ResponseWriter, *http.Request) {})
+	router.GET("/users", func(http.ResponseWriter, *http.Request) {})
+	router.Handle("/catch-all", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
-	assert.Len(t, router.Routes(), 1)
+	routes := router.Routes()
+	if assert.Len(t, routes, 2) {
+		assert.Equal(t, "GET", routes[0].Method())
+		assert.Equal(t, "/users", routes[0].Path())
+		assert.Equal(t, "*", routes[1].Method())
+		assert.Equal(t, "/catch-all", routes[1].Path())
+	}
+}
+
+func TestRouterGroupRoutes(t *testing.T) {
+	router := trail.New()
+	api := router.Group("/api")
+	api.GET("/users", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	api.POST("/users", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusCreated) })
+	router.GET("/health", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+
+	apiRoutes := api.Routes()
+	assert.Len(t, apiRoutes, 2)
+	routeStrs := make([]string, len(apiRoutes))
+	for i, route := range apiRoutes {
+		routeStrs[i] = route.String()
+	}
+	assert.ElementsMatch(t, []string{"GET /api/users", "POST /api/users"}, routeStrs)
+	assert.Len(t, router.Routes(), 3)
+}
+
+func TestRouterUseNoArgs(t *testing.T) {
+	router := trail.New()
+	result := router.Use()
+	assert.Same(t, router, result)
+	assert.Empty(t, router.Routes())
+}
+
+func TestRouterBindEdgeCases(t *testing.T) {
+	t.Run("bind at root (empty prefix)", func(t *testing.T) {
+		api := trail.New()
+		api.GET("/users", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		router := trail.New()
+		router.Bind("", api)
+
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/users", http.NoBody))
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.Len(t, router.Routes(), 1)
+	})
+
+	t.Run("bind sub-group panics", func(t *testing.T) {
+		base := trail.New()
+		sub := base.Group("/v1")
+		sub.GET("/users", func(w http.ResponseWriter, r *http.Request) {})
+		router := trail.New()
+		assert.Panics(t, func() {
+			router.Bind("/api", sub)
+		})
+	})
+
+	t.Run("duplicate route panics", func(t *testing.T) {
+		api1 := trail.New()
+		api1.GET("/users", func(w http.ResponseWriter, r *http.Request) {})
+		router := trail.New()
+		router.Bind("/api", api1)
+
+		api2 := trail.New()
+		api2.GET("/users", func(w http.ResponseWriter, r *http.Request) {})
+		assert.Panics(t, func() {
+			router.Bind("/api", api2)
+		})
+	})
+}
+
+func TestRouterPathNormalizationEdgeCases(t *testing.T) {
+	cases := []struct {
+		name        string
+		setup       func(*trail.Router)
+		requestPath string
+		wantCode    int
+	}{
+		{
+			name: "path without leading slash",
+			setup: func(r *trail.Router) {
+				r.GET("noSlash", func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				})
+			},
+			requestPath: "/noSlash",
+			wantCode:    http.StatusOK,
+		},
+		{
+			name: "group prefix without leading slash",
+			setup: func(r *trail.Router) {
+				g := r.Group("api")
+				g.GET("/users", func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				})
+			},
+			requestPath: "/api/users",
+			wantCode:    http.StatusOK,
+		},
+		{
+			name: "path equals group prefix",
+			setup: func(r *trail.Router) {
+				g := r.Group("/api")
+				g.GET("/api", func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				})
+			},
+			requestPath: "/api/",
+			wantCode:    http.StatusOK,
+		},
+		{
+			name: "absolute path includes group prefix",
+			setup: func(r *trail.Router) {
+				g := r.Group("/api")
+				g.GET("/api/users", func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				})
+			},
+			requestPath: "/api/users",
+			wantCode:    http.StatusOK,
+		},
+		{
+			name: "empty child group prefix",
+			setup: func(r *trail.Router) {
+				g := r.Group("/api")
+				sub := g.Group("")
+				sub.GET("/users", func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				})
+			},
+			requestPath: "/api/users",
+			wantCode:    http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			router := trail.New()
+			tc.setup(router)
+
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, tc.requestPath, http.NoBody))
+
+			assert.Equal(t, tc.wantCode, rr.Code)
+		})
+	}
 }
 
 // middleware tests
-
 func TestRouterMiddlewareUsage(t *testing.T) {
 	t.Run("router-level middleware", func(t *testing.T) {
 		router := trail.New()
@@ -560,270 +706,10 @@ func TestRouterMiddlewareOrder(t *testing.T) {
 	router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/test", http.NoBody))
 
 	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, []string{"mw2-before", "mw1-before", "handler", "mw1-after", "mw2-after"}, order)
-}
-
-func TestRouteBuilderMiddleware(t *testing.T) {
-	t.Run("inherits parent middleware", func(t *testing.T) {
-		var middlewareExecuted bool
-		var handlerExecuted bool
-
-		parentMiddleware := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				middlewareExecuted = true
-				w.Header().Set("X-Parent-Middleware", "executed")
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		router := trail.New()
-		group := router.Group("/api", parentMiddleware)
-
-		group.Route(http.MethodGet, "/test").Handler(func(w http.ResponseWriter, r *http.Request) {
-			handlerExecuted = true
-			w.WriteHeader(http.StatusOK)
-		})
-
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/test", http.NoBody))
-
-		assert.True(t, middlewareExecuted, "expected parent group middleware to execute")
-		assert.True(t, handlerExecuted, "expected handler to execute")
-		assert.Equal(t, "executed", rr.Header().Get("X-Parent-Middleware"))
-		assert.Equal(t, http.StatusOK, rr.Code)
-	})
-
-	t.Run("inherits nested middleware", func(t *testing.T) {
-		var rootExecuted bool
-		var groupExecuted bool
-		var nestedExecuted bool
-
-		rootMiddleware := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				rootExecuted = true
-				w.Header().Set("X-Root-Middleware", "executed")
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		groupMiddleware := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				groupExecuted = true
-				w.Header().Set("X-Group-Middleware", "executed")
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		nestedMiddleware := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				nestedExecuted = true
-				w.Header().Set("X-Nested-Middleware", "executed")
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		router := trail.New()
-		router.Use(rootMiddleware)
-
-		api := router.Group("/api", groupMiddleware)
-		v1 := api.Group("/v1", nestedMiddleware)
-
-		v1.Route(http.MethodGet, "/users").Handler(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})
-
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v1/users", http.NoBody))
-
-		assert.True(t, rootExecuted, "expected root middleware to execute")
-		assert.True(t, groupExecuted, "expected group middleware to execute")
-		assert.True(t, nestedExecuted, "expected nested middleware to execute")
-
-		assert.Equal(t, "executed", rr.Header().Get("X-Root-Middleware"))
-		assert.Equal(t, "executed", rr.Header().Get("X-Group-Middleware"))
-		assert.Equal(t, "executed", rr.Header().Get("X-Nested-Middleware"))
-		assert.Equal(t, http.StatusOK, rr.Code)
-	})
-
-	t.Run("combines additional middleware", func(t *testing.T) {
-		var parentExecuted bool
-		var routeExecuted bool
-
-		parentMiddleware := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				parentExecuted = true
-				w.Header().Set("X-Parent", "executed")
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		routeMiddleware := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				routeExecuted = true
-				w.Header().Set("X-Route", "executed")
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		router := trail.New()
-		group := router.Group("/api", parentMiddleware)
-
-		group.Route(http.MethodPost, "/data").
-			With(routeMiddleware).
-			Handler(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusCreated)
-			})
-
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/data", http.NoBody))
-
-		assert.True(t, parentExecuted, "expected parent middleware to execute")
-		assert.True(t, routeExecuted, "expected route middleware to execute")
-		assert.Equal(t, "executed", rr.Header().Get("X-Parent"))
-		assert.Equal(t, "executed", rr.Header().Get("X-Route"))
-		assert.Equal(t, http.StatusCreated, rr.Code)
-	})
-
-	t.Run("root middleware executes once", func(t *testing.T) {
-		var hits int
-
-		rootMiddleware := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hits++
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		router := trail.New()
-		router.Use(rootMiddleware)
-
-		router.Route(http.MethodGet, "/dup").Handler(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})
-
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/dup", http.NoBody))
-
-		assert.Equal(t, http.StatusOK, rr.Code)
-		assert.Equal(t, 1, hits)
-	})
-}
-
-func TestMiddlewareDuplicationScenarios(t *testing.T) {
-	t.Run("route builder executes once", func(t *testing.T) {
-		var count int
-
-		countingMiddleware := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				count++
-				w.Header().Add("X-Execution-Count", "1")
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		router := trail.New()
-		group := router.Group("/api", countingMiddleware)
-
-		group.Route(http.MethodGet, "/test").Handler(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})
-
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/test", http.NoBody))
-
-		assert.Equal(t, 1, count, "middleware should execute exactly once")
-		assert.Len(t, rr.Header().Values("X-Execution-Count"), 1)
-		assert.Equal(t, http.StatusOK, rr.Code)
-	})
-
-	t.Run("same middleware reused executes twice", func(t *testing.T) {
-		var hits int
-
-		mw := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hits++
-				w.Header().Add("X-MW", "executed")
-				next.ServeHTTP(w, r)
-			})
-		}
-
-		router := trail.New()
-		router.Use(mw)
-
-		group := router.Group("/api", mw)
-		group.Route(http.MethodGet, "/test").Handler(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})
-
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/test", http.NoBody))
-
-		assert.Equal(t, 2, hits)
-		assert.Equal(t, http.StatusOK, rr.Code)
-	})
-
-	t.Run("route builder matches verb helpers", func(t *testing.T) {
-		cases := []struct {
-			name     string
-			register func(*trail.Router, *trail.Router)
-		}{
-			{
-				name: "route_builder",
-				register: func(root *trail.Router, group *trail.Router) {
-					group.Route(http.MethodGet, "/test").Handler(func(w http.ResponseWriter, r *http.Request) {
-						w.WriteHeader(http.StatusOK)
-					})
-				},
-			},
-			{
-				name: "verb_helper",
-				register: func(root *trail.Router, group *trail.Router) {
-					group.GET("/test", func(w http.ResponseWriter, r *http.Request) {
-						w.WriteHeader(http.StatusOK)
-					})
-				},
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-
-				type counters struct {
-					root  int
-					group int
-				}
-
-				var c counters
-
-				middleware := func(counter *int) func(http.Handler) http.Handler {
-					return func(next http.Handler) http.Handler {
-						return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-							*counter++
-							next.ServeHTTP(w, r)
-						})
-					}
-				}
-
-				root := trail.New()
-				root.Use(middleware(&c.root))
-				group := root.Group("/api", middleware(&c.group))
-
-				tc.register(root, group)
-
-				rr := httptest.NewRecorder()
-				root.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/test", http.NoBody))
-
-				assert.Equal(t, http.StatusOK, rr.Code)
-				assert.Equal(t, 1, c.root, "root middleware should execute once")
-				assert.Equal(t, 1, c.group, "group middleware should execute once")
-			})
-		}
-	})
+	assert.Equal(t, []string{"mw1-before", "mw2-before", "handler", "mw2-after", "mw1-after"}, order)
 }
 
 // helpers
-
 var testMiddleware = func(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Test-Middleware", "true")
@@ -861,7 +747,6 @@ func testLogger() (*slog.Logger, *bytes.Buffer) {
 type responseWriterWrapper struct {
 	http.ResponseWriter
 	statusCode    int
-	bytesWritten  int
 	headerWritten bool
 }
 
@@ -884,10 +769,7 @@ func (rw *responseWriterWrapper) Write(b []byte) (int, error) {
 		rw.WriteHeader(http.StatusOK)
 	}
 
-	n, err := rw.ResponseWriter.Write(b)
-	rw.bytesWritten += n
-
-	return n, err
+	return rw.ResponseWriter.Write(b)
 }
 
 func (rw *responseWriterWrapper) Unwrap() http.ResponseWriter {
